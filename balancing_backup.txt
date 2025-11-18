@@ -1,0 +1,167 @@
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <PID_v1.h>
+
+// -------------------- PIN CONFIGURATION --------------------
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+#define ENA_PIN 13
+#define IN1_PIN 12
+#define IN2_PIN 14
+
+#define ENB_PIN 25
+#define IN3_PIN 27
+#define IN4_PIN 26
+
+Adafruit_MPU6050 mpu;
+
+// PID variables
+double setpoint = 0;
+double input, output;
+
+// Balanced PID - responsive but controlled
+double Kp = 20;   // Strong proportional for quick correction
+double Ki = 0.3;    // Small integral to eliminate drift
+double Kd = 1.0;    // High derivative to dampen oscillations
+
+PID pid(&input, &output, &setpoint, Kp, Ki, Kd, DIRECT);
+
+// Complementary filter
+float angle = 0;
+float gyroAngleY = 0;
+unsigned long lastTime = 0;
+
+// Deadband to prevent jitter
+#define ANGLE_DEADBAND 0.3      // Larger deadband to reduce small corrections
+#define MIN_MOTOR_SPEED 45      // Higher minimum for consistent action
+#define MAX_MOTOR_SPEED 80     // Reduced max to limit swing amplitude
+#define OUTPUT_FILTER 0.5       // More smoothing to reduce jerky movements
+#define MAX_ANGLE_LIMIT 40      // Software limit for oscillations
+
+// -------------------- MOTOR FUNCTION --------------------
+void setMotorSpeed(int speed) {
+  // Limit maximum speed to prevent violent corrections
+  speed = constrain(speed, -MAX_MOTOR_SPEED, MAX_MOTOR_SPEED);
+  
+  // Apply deadband to prevent motor jitter at low speeds
+  if (abs(speed) < MIN_MOTOR_SPEED) {
+    speed = 0;
+  }
+  
+  int pwm = abs(speed);
+
+  if (speed > 0) {
+    // forward
+    digitalWrite(IN1_PIN, LOW);
+    digitalWrite(IN2_PIN, HIGH);
+    analogWrite(ENA_PIN, pwm);
+
+    digitalWrite(IN3_PIN, LOW);
+    digitalWrite(IN4_PIN, HIGH);
+    analogWrite(ENB_PIN, pwm);
+
+  } else if (speed < 0) {
+    // backward
+    digitalWrite(IN1_PIN, HIGH);
+    digitalWrite(IN2_PIN, LOW);
+    analogWrite(ENA_PIN, pwm);
+
+    digitalWrite(IN3_PIN, HIGH);
+    digitalWrite(IN4_PIN, LOW);
+    analogWrite(ENB_PIN, pwm);
+
+  } else {
+    analogWrite(ENA_PIN, 0);
+    analogWrite(ENB_PIN, 0);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  pinMode(IN1_PIN, OUTPUT);
+  pinMode(IN2_PIN, OUTPUT);
+  pinMode(IN3_PIN, OUTPUT);
+  pinMode(IN4_PIN, OUTPUT);
+
+  if (!mpu.begin()) {
+    Serial.println("MPU NOT FOUND!");
+    while (1);
+  }
+
+  mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
+  mpu.setGyroRange(MPU6050_RANGE_250_DEG);
+  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+
+  setpoint = 0;
+
+  pid.SetMode(AUTOMATIC);
+  pid.SetOutputLimits(-MAX_MOTOR_SPEED, MAX_MOTOR_SPEED);  // Limit PID output
+  pid.SetSampleTime(12);  // Balanced sample time (12ms)
+  
+  lastTime = millis();
+  
+  Serial.println("Self-Balancing Bot Initialized!");
+  delay(1000);
+}
+
+void loop() {
+  unsigned long currentTime = millis();
+  float dt = (currentTime - lastTime) / 1000.0;  // Convert to seconds
+  lastTime = currentTime;
+  
+  sensors_event_t a, g, t;
+  mpu.getEvent(&a, &g, &t);
+
+  // Calculate angle from accelerometer
+  float accelAngle = -atan2(a.acceleration.y, a.acceleration.z) * 57.2958;
+  
+  // Integrate gyroscope to get angle
+  gyroAngleY += g.gyro.x * dt * 57.2958;  // Convert rad/s to degrees
+  
+  // Complementary filter (97% gyro, 3% accel) - smooth and stable
+  angle = 0.97 * (angle + g.gyro.x * dt * 57.2958) + 0.03 * accelAngle;
+  
+  // Moderate smoothing to reduce high-frequency oscillations
+  static float filteredAngle = 0;
+  filteredAngle = 0.7 * filteredAngle + 0.3 * angle;
+  
+  // Apply deadband for tighter control
+  if (abs(filteredAngle - setpoint) < ANGLE_DEADBAND) {
+    input = setpoint;
+  } else {
+    input = filteredAngle;
+  }
+  
+  // Compute PID
+  pid.Compute();
+  
+  // Smooth the motor output to prevent jerky movements
+  static float smoothOutput = 0;
+  smoothOutput = OUTPUT_FILTER * smoothOutput + (1.0 - OUTPUT_FILTER) * output;
+  
+  // Limit angle swing - reduce motor power if angle exceeds limit
+  float angleMagnitude = abs(filteredAngle);
+  if (angleMagnitude > MAX_ANGLE_LIMIT) {
+    // Reduce output proportionally when angle exceeds limit
+    float reduction = MAX_ANGLE_LIMIT / angleMagnitude;
+    smoothOutput *= reduction;
+  }
+  
+  // Safety: Stop if angle too large (fallen over)
+  if (abs(angle) > 45) {
+    setMotorSpeed(0);
+    Serial.println("FALLEN! Angle: " + String(angle));
+  } else {
+    setMotorSpeed((int)smoothOutput);
+  }
+  
+  // Debug output (comment out for better performance)
+  // Serial.print("Angle: "); Serial.print(filteredAngle);
+  // Serial.print(" | Output: "); Serial.println(smoothOutput);
+  
+  delay(8);  // Balanced loop timing (8ms)
+}

@@ -1,0 +1,219 @@
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <PID_v1.h>
+
+// -------------------- PIN CONFIGURATION --------------------
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+#define ENA_PIN 13
+#define IN1_PIN 12
+#define IN2_PIN 14
+
+#define ENB_PIN 25
+#define IN3_PIN 27
+#define IN4_PIN 26
+
+Adafruit_MPU6050 mpu;
+
+// PID variables
+double setpoint = 0.0;  // Center at 0 degrees
+double input, output;
+
+// Tuned PID for your bot - balanced response
+double Kp = 45;    // Higher proportional for faster response
+double Ki = 0.9;   // Small integral to prevent drift
+double Kd = 5.5;   // High derivative to dampen oscillations
+
+PID pid(&input, &output, &setpoint, Kp, Ki, Kd, DIRECT);
+
+// Complementary filter
+float angle = 0;
+unsigned long lastTime = 0;
+
+// Safety and control limits
+#define STABLE_ZONE_MIN -2.0    // Lower bound of stable zone
+#define STABLE_ZONE_MAX 2.0     // Upper bound of stable zone
+#define MIN_SAFE_ANGLE -15.0    // Minimum safe angle before stopping
+#define MAX_SAFE_ANGLE 15.0     // Maximum safe angle before stopping
+#define MIN_MOTOR_SPEED 48      // Minimum PWM for motors
+#define MAX_MOTOR_SPEED 150     // Maximum PWM - balanced power
+#define OUTPUT_FILTER 0.4       // Moderate smoothing for stability
+#define MAX_ACCEL_CENTER 15     // Acceleration near center
+#define MAX_ACCEL_EDGE 28       // Acceleration at edges - controlled but responsive
+
+// -------------------- MOTOR FUNCTION --------------------
+void setMotorSpeed(int speed) {
+  // Limit maximum speed
+  speed = constrain(speed, -MAX_MOTOR_SPEED, MAX_MOTOR_SPEED);
+  
+  // Apply deadband to prevent motor jitter
+  if (abs(speed) < MIN_MOTOR_SPEED) {
+    speed = 0;
+  }
+  
+  int pwm = abs(speed);
+
+  if (speed > 0) {
+    // forward
+    digitalWrite(IN1_PIN, LOW);
+    digitalWrite(IN2_PIN, HIGH);
+    analogWrite(ENA_PIN, pwm);
+
+    digitalWrite(IN3_PIN, LOW);
+    digitalWrite(IN4_PIN, HIGH);
+    analogWrite(ENB_PIN, pwm);
+
+  } else if (speed < 0) {
+    // backward
+    digitalWrite(IN1_PIN, HIGH);
+    digitalWrite(IN2_PIN, LOW);
+    analogWrite(ENA_PIN, pwm);
+
+    digitalWrite(IN3_PIN, HIGH);
+    digitalWrite(IN4_PIN, LOW);
+    analogWrite(ENB_PIN, pwm);
+
+  } else {
+    analogWrite(ENA_PIN, 0);
+    analogWrite(ENB_PIN, 0);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  pinMode(IN1_PIN, OUTPUT);
+  pinMode(IN2_PIN, OUTPUT);
+  pinMode(IN3_PIN, OUTPUT);
+  pinMode(IN4_PIN, OUTPUT);
+
+  if (!mpu.begin()) {
+    Serial.println("MPU NOT FOUND!");
+    while (1);
+  }
+
+  mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
+  mpu.setGyroRange(MPU6050_RANGE_250_DEG);
+  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+
+  pid.SetMode(AUTOMATIC);
+  pid.SetOutputLimits(-MAX_MOTOR_SPEED, MAX_MOTOR_SPEED);
+  pid.SetSampleTime(5);  // Faster PID updates - 5ms instead of 10ms
+  
+  lastTime = millis();
+  
+  Serial.println("Self-Balancing Bot - Angle YZ Control");
+  Serial.println("Setpoint: 0° (center)");
+  Serial.println("Stable Zone: -2° to 2° | Safe Range: -15° to +15°");
+  delay(1000);
+}
+
+void loop() {
+  unsigned long currentTime = millis();
+  float dt = (currentTime - lastTime) / 1000.0;
+  lastTime = currentTime;
+  
+  sensors_event_t a, g, t;
+  mpu.getEvent(&a, &g, &t);
+
+  // Calculate angle from accelerometer (Angle YZ - pitch)
+  float accelAngle = atan2(a.acceleration.y, a.acceleration.z) * 57.2958;
+  
+  // Complementary filter (96% gyro, 4% accel)
+  angle = 0.96 * (angle + g.gyro.x * dt * 57.2958) + 0.04 * accelAngle;
+  
+  // Smooth the angle - less filtering for faster response
+  static float filteredAngle = 0.0;
+  filteredAngle = 0.6 * filteredAngle + 0.4 * angle;
+  
+  // Smooth motor output (declare outside if-else for scope)
+  static float smoothOutput = 0;
+  
+  // Always set input for PID
+  input = filteredAngle;
+  
+  // Compute PID
+  pid.Compute();
+  
+  // Progressive reaction based on angle zones with distance-based scaling
+  float reactionScale = 0;
+  float urgencyMultiplier = 1.0;  // Boost response when near edges
+  
+  // Define zones
+  #define GENTLE_ZONE_MIN -1.0  // Gentle reaction zone lower bound
+  #define GENTLE_ZONE_MAX 1.0   // Gentle reaction zone upper bound
+  #define IDLE_ZONE_MIN -0.3    // Very close to setpoint - minimal reaction (narrower)
+  #define IDLE_ZONE_MAX 0.3     // Very close to setpoint - minimal reaction (narrower)
+  
+  // Calculate distance from setpoint
+  float distanceFromSetpoint = abs(filteredAngle - setpoint);
+  
+  if (filteredAngle >= IDLE_ZONE_MIN && filteredAngle <= IDLE_ZONE_MAX) {
+    // Near idle value (-0.3° to 0.3°) - very gentle (20-30% power)
+    float position = abs(filteredAngle) / 0.3;  // 0 at center, 1 at edges
+    reactionScale = 0.2 + (0.1 * position);
+    urgencyMultiplier = 1.0;
+  } else if (filteredAngle >= GENTLE_ZONE_MIN && filteredAngle <= GENTLE_ZONE_MAX) {
+    // Gentle reaction zone (-1° to -0.3° and 0.3° to 1°) - moderate (40-60% power)
+    if (filteredAngle < 0) {
+      float position = (filteredAngle - GENTLE_ZONE_MIN) / 0.7;
+      reactionScale = 0.6 - (0.2 * (1 - position));
+    } else {
+      float position = (filteredAngle - 0.3) / 0.7;
+      reactionScale = 0.4 + (0.2 * position);
+    }
+    urgencyMultiplier = 1.0;
+  } else if (filteredAngle >= STABLE_ZONE_MIN && filteredAngle <= STABLE_ZONE_MAX) {
+    // Approaching edges (-2° to -1° and 1° to 2°) - stronger (70-90% power)
+    if (filteredAngle < GENTLE_ZONE_MIN) {
+      float position = (filteredAngle - STABLE_ZONE_MIN) / 1.0;
+      reactionScale = 0.9 - (0.2 * (1 - position));
+    } else {
+      float position = (filteredAngle - GENTLE_ZONE_MAX) / 1.0;
+      reactionScale = 0.7 + (0.2 * position);
+    }
+    urgencyMultiplier = 1.15;  // 15% boost near edges
+  } else {
+    // Outside stable zone - full reaction with 30% boost
+    reactionScale = 1.0;
+    urgencyMultiplier = 1.3;  // 30% boost when falling
+  }
+  
+  // Apply scaled output with smoothing and urgency boost
+  float targetOutput = output * reactionScale * urgencyMultiplier;
+  smoothOutput = OUTPUT_FILTER * smoothOutput + (1.0 - OUTPUT_FILTER) * targetOutput;
+  
+  // Adaptive acceleration limit - faster at edges, slower near center
+  static float lastMotorSpeed = 0;
+  float desiredSpeed = smoothOutput;
+  float speedChange = desiredSpeed - lastMotorSpeed;
+  
+  // Calculate adaptive max acceleration based on urgency
+  float adaptiveMaxAccel = MAX_ACCEL_CENTER + (MAX_ACCEL_EDGE - MAX_ACCEL_CENTER) * (urgencyMultiplier - 1.0) / 0.3;
+  adaptiveMaxAccel = constrain(adaptiveMaxAccel, MAX_ACCEL_CENTER, MAX_ACCEL_EDGE);
+  
+  // Constrain acceleration
+  if (abs(speedChange) > adaptiveMaxAccel) {
+    desiredSpeed = lastMotorSpeed + (speedChange > 0 ? adaptiveMaxAccel : -adaptiveMaxAccel);
+  }
+  
+  lastMotorSpeed = desiredSpeed;
+  setMotorSpeed((int)desiredSpeed);
+  
+  // Debug output every 100ms
+  static unsigned long lastPrint = 0;
+  if (currentTime - lastPrint > 100) {
+    Serial.print("Angle: ");
+    Serial.print(filteredAngle, 2);
+    Serial.print("° | Target: ");
+    Serial.print(setpoint, 1);
+    Serial.print("° | Output: ");
+    Serial.println((int)smoothOutput);
+    lastPrint = currentTime;
+  }
+  
+  delay(5);  // Faster loop - 5ms instead of 10ms
+}
